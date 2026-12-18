@@ -10,6 +10,7 @@ paths:
 
 files:
   manifest: "manifests/manifest.txt"
+  blobfile: "data/blob_summary.txt"
 
 instrument:
   filter: "F140W"
@@ -18,6 +19,7 @@ instrument:
 
 processing:
   save: false
+  tvb_corr: false
   maskbits:
     - 4
     - 8
@@ -27,10 +29,10 @@ processing:
     - 2.0 # Outlier Sigma
     - 5.0 # Bias (low) Sigma
     - 2.0 # Source (high) Sigma
-    blobs:
-  - id: 148
-    x: 519.0
-    y: 143.0
-    radius: 10.2
-    appeared: 58309.3771
+  blobs:
+    - id: 148
+      x: 519.0
+      y: 143.0
+      radius: 10.2
+      appeared: 58309.3771
   dflat_denominator: "ref"
