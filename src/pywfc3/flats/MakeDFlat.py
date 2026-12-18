@@ -20,7 +20,7 @@ import multiprocessing
 from importlib import resources
 
 from pathlib import Path
-from datetime import datetime
+from datetime import datetime, timezone
 
 import numpy as np
 import pandas as pd
@@ -28,15 +28,18 @@ import pandas as pd
 from scipy import stats
 from astropy.io import fits
 from astropy.stats import sigma_clipped_stats
+from astropy.time import Time
 
-from wfc3tools import calwf3
+from wfc3tools import calwf3, wf3ir
 from astroquery.mast import Observations
 
 from pywfc3 import utils 
 
 class MakeDFlat(object):
     """Class to generate WFC3 IR D-flat"""
-    
+
+    TVB_FILTERS = ('F105W', 'F110W')
+
     wfc3_dum_files = {'F098M': {'pflat': '4ac1921ji_1s_pfl.fits', 
                                 'dflat': '4ac1829li_1s_dfl.fits'}, 
                       'F105W': {'pflat': '4ac19225i_1s_pfl.fits', 
@@ -79,13 +82,17 @@ class MakeDFlat(object):
                     with open(p_file, 'r', encoding='utf-8') as f:
                         params.update(yaml.safe_load(f))
                 except yaml.YAMLError as exc:
-                    warn_msg = "ERROR reading default YMAL file.\n{exc}"
-                    self.logger.info(warn_msg)
+                    warn_msg = f"ERROR reading default YAML file.\n{exc}"
+                    if getattr(self, 'logger', None):
+                        self.logger.info(warn_msg)
                     warnings.warn(warn_msg)
         except ModuleNotFoundError:
-            warn_msg = "WARNING: Could not find pywfc3.parameters module" + \
+            warn_msg = (
+                "WARNING: Could not find pywfc3.parameters module. "
                 "Default parameters not loaded."
-            self.logger.info(warn_msg)
+            )
+            if getattr(self, 'logger', None):
+                self.logger.info(warn_msg)
             warnings.warn(warn_msg)
             
         
@@ -100,9 +107,12 @@ class MakeDFlat(object):
                         params.update(yaml.safe_load(f))
                 # except json.JSONDecodeError as e:
                 except yaml.YAMLError as exc:
-                    warn_msg = "ERROR reading user parameter file "
-                    f"{usr_cfg_file.name}: \n{exc}"
-                    self.logger.info(warn_msg)
+                    warn_msg = (
+                        f"ERROR reading user parameter file "
+                        f"{usr_cfg_file.name}: \n{exc}"
+                    )
+                    if getattr(self, 'logger', None):
+                        self.logger.info(warn_msg)
                     warnings.warn(warn_msg)
                     
         
@@ -111,7 +121,7 @@ class MakeDFlat(object):
         for key, value in vars(cl_args).items():
             if value is not None:
                 cl_overrides = {key: value}
-                params['files'].update(cl_overrides)
+                params.setdefault('files', {}).update(cl_overrides)
         
         # 4. Expand tilde and environment variables for all paths
         if 'paths' in params:
@@ -170,6 +180,11 @@ class MakeDFlat(object):
         """Initializes class attributes in the pool worker processes."""
         cls.params = params
         cls.logger = logging.getLogger("DFlat_Pipe")
+        cls.logger.setLevel(logging.INFO)
+        if not cls.logger.handlers:
+            ch = logging.StreamHandler()
+            ch.setFormatter(logging.Formatter('%(name)s %(asctime)s: %(message)s', datefmt='%H:%M:%S'))
+            cls.logger.addHandler(ch)
     
     
     
@@ -244,7 +259,7 @@ class MakeDFlat(object):
                 filelist = flist
             
             self.params['files']['manifest'] = str(input_manifest)
-        except FileNotFoundError():
+        except FileNotFoundError:
             sys.exit(f"    Input manifest, {manifest}, does not exist.")
             
         self.params['files']['input'] = filelist
@@ -360,8 +375,9 @@ class MakeDFlat(object):
         
         if self.is_wfc3_band(band):
             self.band = band
+            self.params.setdefault('instrument', {})['filter'] = self.band
         else:
-            err_msg = f"Filter, {band}, is not a part of MIRI imager " + \
+            err_msg = f"Filter, {band}, is not a part of WFC3 IR " + \
                         "filter suite.\n"
             sys.exit(err_msg)
         
@@ -638,10 +654,16 @@ class MakeDFlat(object):
         
         
     @classmethod
+    def _is_tvb_enabled(cls, band):
+        """Return True when processing.tvb_corr is enabled and band is F105W/F110W."""
+        tvb_corr = bool(cls.params.get('processing', {}).get('tvb_corr', True))
+        return tvb_corr and isinstance(band, str) and band.strip().upper() in cls.TVB_FILTERS
+
+    @classmethod
     def update_dummy_in_raw(cls, raw_file):
-        """Updates PFLTFILE, DFLTFILE, and ASN_TAB headers in raw files."""
+        """Updates PFLTFILE, DFLTFILE, ASN_TAB, and CRCORR (for TVB filters) headers in raw files."""
         
-        band = fits.getval(raw_file, 'FILTER', ext=0) 
+        band = fits.getval(raw_file, 'FILTER', ext=0).strip().upper()
         
         pflat_name = cls.wfc3_dum_files[band]['pflat']
         dflat_name = cls.wfc3_dum_files[band]['dflat']
@@ -652,18 +674,16 @@ class MakeDFlat(object):
         fits.setval(raw_file, 'PFLTFILE', value=pflat_value, ext=0)
         fits.setval(raw_file, 'DFLTFILE', value=dflat_value, ext=0)
         fits.setval(raw_file, 'ASN_TAB', value='N/A', ext=0)
+
+        # For F105W/F110W TVB flatten-ramp prep (when tvb_corr=True), omit CRCORR on the initial pass
+        if cls._is_tvb_enabled(band):
+            fits.setval(raw_file, 'CRCORR', value='OMIT', ext=0)
         
         return raw_file, pflat_name, dflat_name
     
-    
-    
     @classmethod
-    def _run_single_calw3(cls, args): 
-        
-        unflattened_flt = {'RAW with dummy': None, 'Unflattened FLT': None, 'Unflattened IMA': None}
-        
-        raw_file, pflat, dflat = cls.update_dummy_in_raw(args)
-        
+    def _ensure_dummy_flats(cls, pflat, dflat):
+        """Ensure dummy P-flat and D-flat reference files exist in nref or CWD."""
         nref_dir = os.environ.get('nref')
         if nref_dir:
             pflat_path = Path(nref_dir) / pflat
@@ -679,38 +699,163 @@ class MakeDFlat(object):
             if pref_file.is_file():
                 shutil.copy2(pref_file, pflat_path)
             else:
-                cls.logger.info(f"Dummy reference flat {pflat} not found in "
-                                 f"pref_file.parent")
+                cls.logger.info(f"Dummy reference flat {pflat} not found in {ref_path}")
         
         if not dflat_path.is_file():
             dref_file = ref_path.joinpath(dflat)
             if dref_file.is_file():
                 shutil.copy2(dref_file, dflat_path)
             else:
-                cls.logger.info(f"Dummy reference flat {dflat} not found in "
-                                 f"rdef_file.parent")
-            
-        # Convert raw_file path to a relative path to respect calwf3's <95-char limit
-        rel_raw_file = os.path.relpath(raw_file)
+                cls.logger.info(f"Dummy reference flat {dflat} not found in {ref_path}")
+
+    @classmethod
+    def _apply_tvb_correction(cls, ima_path, out_ima_path):
+        """Apply the flatten-ramp TVB correction to an IMA file and set CRCORR=PERFORM."""
+        # Statistics region excluding the 5-pixel reference border
+        sly = slice(5, 1014)
+        slx = slice(5, 1014)
+
+        out_ima_path = Path(out_ima_path)
+        out_ima_path.parent.mkdir(parents=True, exist_ok=True)
+
+        with fits.open(ima_path) as ima:
+            nsamp = ima[0].header['NSAMP']
+            total_countrate = np.median(ima['SCI', 1].data[sly, slx])
+
+            # Shift each sample (excluding the zeroth read at extver=NSAMP) to total_countrate
+            for i in range(nsamp - 1):
+                sci_data = ima['SCI', i + 1].data
+                med = np.median(sci_data[sly, slx])
+                delta = sci_data.dtype.type(total_countrate - med)
+                sci_data += delta
+
+            # Re-enable ramp fitting / cosmic-ray rejection for the second calwf3 run
+            ima[0].header['CRCORR'] = 'PERFORM'
+            ima[0].header.add_history('Applied TVB flatten-ramp correction in MakeDFlat.')
+            ima.writeto(out_ima_path, overwrite=True)
+
+        cls.logger.info(f"Saved TVB-corrected IMA file: {out_ima_path}")
+        return out_ima_path
+
+    @classmethod
+    def _run_calwf3_file(cls, file_path, use_wf3ir=False):
+        """Run calwf3 (on RAW) or wf3ir (on IMA) using a relative path (<95 chars)."""
+        rel_path = os.path.relpath(file_path)
+        if len(rel_path) >= 95:
+            cls.logger.warning(
+                f"Relative path passed to calwf3/wf3ir is {len(rel_path)} chars (>= 95): {rel_path}"
+            )
+        if use_wf3ir:
+            wf3ir(rel_path, verbose=True, log_func=cls.logger.info)
+        else:
+            calwf3(rel_path, save_tmp=True, verbose=True, log_func=cls.logger.info)
+
+    @classmethod
+    def _run_tvb_calw3(cls, raw_path):
+        """Execute two-pass calwf3 with TVB flatten-ramp correction for F105W/F110W."""
+        calwf3_dir = raw_path.parent
+        prefix = (
+            raw_path.name[:-len('_raw.fits')]
+            if raw_path.name.endswith('_raw.fits')
+            else raw_path.stem.replace('_raw', '')
+        )
+
+        ima_path = calwf3_dir / f"{prefix}_ima.fits"
+        flt_path = calwf3_dir / f"{prefix}_flt.fits"
+        pretvb_ima_path = calwf3_dir / f"{prefix}_pretvb_ima.fits"
+        pretvb_flt_path = calwf3_dir / f"{prefix}_pretvb_flt.fits"
+
+        tvb_dir = calwf3_dir / 'tvb_corrected'
+        tvb_dir.mkdir(parents=True, exist_ok=True)
+        tvb_ima_path = tvb_dir / f"{prefix}_ima.fits"
+        tvb_out_ima_path = tvb_dir / f"{prefix}_ima_ima.fits"
+        tvb_out_flt_path = tvb_dir / f"{prefix}_ima_flt.fits"
+
+        if flt_path.is_file() and tvb_out_flt_path.is_file():
+            cls.logger.info(
+                f"Found existing TVB-corrected {flt_path.name} and "
+                f"{tvb_out_flt_path.name}. Skipping TVB calwf3 rerun."
+            )
+            final_ima = (
+                str(tvb_out_ima_path) if tvb_out_ima_path.is_file()
+                else (str(pretvb_ima_path) if pretvb_ima_path.is_file() else None)
+            )
+            return str(flt_path), final_ima
+
+        # 1. Run initial calwf3 with CRCORR=OMIT and rename outputs to *_pretvb_*.fits
+        if not pretvb_ima_path.is_file():
+            if not ima_path.is_file():
+                if flt_path.is_file():
+                    flt_path.unlink()
+                cls._run_calwf3_file(raw_path)
+            if ima_path.is_file():
+                shutil.move(str(ima_path), str(pretvb_ima_path))
+                cls.logger.info(f"Renamed {ima_path.name} -> {pretvb_ima_path.name}")
+            if flt_path.is_file():
+                shutil.move(str(flt_path), str(pretvb_flt_path))
+                cls.logger.info(f"Renamed {flt_path.name} -> {pretvb_flt_path.name}")
+
+        if not pretvb_ima_path.is_file():
+            raise FileNotFoundError(
+                f"Expected pre-TVB IMA file not found after initial calwf3 run: {pretvb_ima_path}"
+            )
+
+        # 2. Apply flatten-ramp correction and save updated IMA in tvb_corrected/
+        if not tvb_ima_path.is_file():
+            cls._apply_tvb_correction(pretvb_ima_path, tvb_ima_path)
+
+        # 3. Run wf3ir on the TVB-corrected IMA (produces *_ima_ima.fits and *_ima_flt.fits)
+        if not tvb_out_flt_path.is_file():
+            if tvb_out_ima_path.is_file():
+                tvb_out_ima_path.unlink()
+            cls._run_calwf3_file(tvb_ima_path, use_wf3ir=True)
+
+        # 4. Copy final TVB-corrected *_ima_flt.fits back to calwf3_pipe/*_flt.fits
+        if tvb_out_flt_path.is_file():
+            shutil.copy2(tvb_out_flt_path, flt_path)
+            cls.logger.info(f"Copied {tvb_out_flt_path} -> {flt_path}")
+
+        final_flt = str(flt_path) if flt_path.is_file() else None
+        final_ima = (
+            str(tvb_out_ima_path) if tvb_out_ima_path.is_file()
+            else (str(pretvb_ima_path) if pretvb_ima_path.is_file() else None)
+        )
+        return final_flt, final_ima
+
+    @classmethod
+    def _run_single_calw3(cls, args): 
+        
+        unflattened_flt = {'RAW with dummy': None, 'Unflattened FLT': None, 'Unflattened IMA': None}
+        
+        raw_file, pflat, dflat = cls.update_dummy_in_raw(args)
+        cls._ensure_dummy_flats(pflat, dflat)
+
+        raw_path = Path(raw_file)
+        band = fits.getval(raw_file, 'FILTER', ext=0).strip().upper()
         
         try:
-            flt_path = raw_file.replace('_raw', '_flt')
-            ima_path = raw_file.replace('_raw', '_ima')
-            
-            if not Path(flt_path).is_file() and not Path(ima_path).is_file():
-                calwf3(rel_raw_file, save_tmp=True, 
-                       verbose=True, log_func=cls.logger.info)
+            if cls._is_tvb_enabled(band):
+                final_flt, final_ima = cls._run_tvb_calw3(raw_path)
+                unflattened_flt['RAW with dummy'] = raw_file
+                unflattened_flt['Unflattened FLT'] = final_flt
+                unflattened_flt['Unflattened IMA'] = final_ima
             else:
-                file_found_msg = f"""Found {Path(flt_path).name} or 
-                    {Path(ima_path).name}. Check flat file keywords in the 
-                    header to ensure dummy flat was used in the reduction."""
-                cls.logger.info(file_found_msg)
-        
-            unflattened_flt['RAW with dummy'] = raw_file
-            unflattened_flt['Unflattened FLT'] = flt_path \
-                if Path(flt_path).is_file() else None
-            unflattened_flt['Unflattened IMA'] = ima_path \
-                if Path(ima_path).is_file() else None
+                flt_path = raw_file.replace('_raw', '_flt')
+                ima_path = raw_file.replace('_raw', '_ima')
+                
+                if not Path(flt_path).is_file() and not Path(ima_path).is_file():
+                    cls._run_calwf3_file(raw_file)
+                else:
+                    file_found_msg = f"""Found {Path(flt_path).name} or 
+                        {Path(ima_path).name}. Check flat file keywords in the 
+                        header to ensure dummy flat was used in the reduction."""
+                    cls.logger.info(file_found_msg)
+            
+                unflattened_flt['RAW with dummy'] = raw_file
+                unflattened_flt['Unflattened FLT'] = flt_path \
+                    if Path(flt_path).is_file() else None
+                unflattened_flt['Unflattened IMA'] = ima_path \
+                    if Path(ima_path).is_file() else None
         except Exception as e:
             cls.logger.error(f"calwf3 execution failed for {raw_file}: {e}")
             
@@ -778,6 +923,9 @@ class MakeDFlat(object):
         real_pflat = dummy_pflat.replace('_1s_pfl.fits', '_pfl.fits')
         real_dflat = dummy_dflat.replace('_1s_dfl.fits', '_dfl.fits')
         
+        # Ensure dummy flats exist in nref before spawning worker processes
+        self._ensure_dummy_flats(dummy_pflat, dummy_dflat)
+
         # Check dummy files in nref
         dp_path = check_nref / dummy_pflat
         dd_path = check_nref / dummy_dflat
@@ -805,6 +953,20 @@ class MakeDFlat(object):
         # Define and create calwf3 calibration subdirectory
         calwf3_outdir = Path(outpath) / 'calwf3_pipe'
         calwf3_outdir.mkdir(parents=True, exist_ok=True)
+
+        band = self.params.get('instrument', {}).get('filter') or getattr(self, 'band', '')
+        if self._is_tvb_enabled(band):
+            tvb_outdir = calwf3_outdir / 'tvb_corrected'
+            tvb_outdir.mkdir(parents=True, exist_ok=True)
+            self.logger.info(
+                f"TVB correction enabled for filter {band.strip().upper()}. "
+                f"Using subdirectory: {tvb_outdir}"
+            )
+        elif isinstance(band, str) and band.strip().upper() in self.TVB_FILTERS:
+            self.logger.info(
+                f"TVB correction disabled (tvb_corr=False) for filter {band.strip().upper()}. "
+                "Using standard single-pass calwf3."
+            )
             
         # 1. Get unique parent paths from the RAW with dummy column
         unique_parents = {Path(f).resolve().parent for f in input_df['RAW with dummy']}
@@ -1290,12 +1452,10 @@ class MakeDFlat(object):
         tuple
             (flat, flat_unc, mask) for the stacked subset.
         """
-        n_files = len(subset_df)
-        sci_data = None
-        err_data = None
+        sci_list = []
         stacked_files = []
 
-        for i, (idx, row) in enumerate(subset_df.iterrows()):
+        for _, row in subset_df.iterrows():
             # 1. Determine unflattened file path (fl) to load SCI & ERR arrays
             fl = row.get('Unflattened FLT')
             if not fl or pd.isna(fl):
@@ -1330,20 +1490,18 @@ class MakeDFlat(object):
             hdul['SCI', 1].data[mask] = np.nan
             hdul['ERR', 1].data[mask] = np.nan
 
-            if sci_data is None:
-                nx = hdul['SCI', 1].data.shape[0]
-                ny = hdul['SCI', 1].data.shape[1]
-                sci_data = np.zeros((n_files, nx, ny))
-                err_data = np.zeros((n_files, nx, ny))
-
             # Normalization region 101:900, 101:900
             sci_mval = np.nanmean(hdul['SCI', 1].data[101:900, 101:900])
-            err_mval = np.nanmean(hdul['ERR', 1].data[101:900, 101:900])
-
-            sci_data[i, :, :] = hdul['SCI', 1].data / sci_mval
-            err_data[i, :, :] = hdul['ERR', 1].data / err_mval
+            sci_list.append(hdul['SCI', 1].data / sci_mval)
 
             hdul.close()
+
+        if not sci_list or not stacked_files:
+            self.logger.error("No valid Unflattened FLT files available to stack.")
+            return None, None, None
+
+        n_files = len(stacked_files)
+        sci_data = np.stack(sci_list, axis=0)
 
         with warnings.catch_warnings(action="ignore"):
             sf_mean, sf_median, sf_std = sigma_clipped_stats(
@@ -1583,7 +1741,7 @@ class MakeDFlat(object):
 
         # 4. Loop through each active blob
         for b_id, b_info in blobs.items():
-            if 'flat' not in b_info or 'flat_unc' not in b_info:
+            if b_info.get('flat') is None or b_info.get('flat_unc') is None:
                 self.logger.warning(f"Blob {b_id} is missing stacked flat arrays. Skipping.")
                 continue
                 
@@ -1722,37 +1880,63 @@ class MakeDFlat(object):
         header.append(fits.Card('HISTORY', "=" * 72))
 
     def update_dflat_with_blobs(self, blobs, divided_dflat_paths):
-        """Updates the current reference D-flat by inserting circular blob regions
-        from the ratioed flats. Saves the updated D-flat in the output directory
-        with a timestamped filename.
+        """Incrementally update the baseline CRDS D-flat for each active blob.
+
+        Active blobs are processed in chronological order by appearance MJD.
+        Starting from the baseline CRDS D-flat, each blob is inserted cumulatively
+        into the previous D-flat, updating USEAFTER to the blob's appearance date
+        (CRDS format '%b %d %Y %H:%M:%S') and saving <base>_<blob_id>_dfl.fits
+        along with a cumulative <base>_<blob_id>_dfl.reg DS9 region file.
 
         Parameters
         ----------
         blobs : dict
-            Dictionary of active blobs containing keys: 'x', 'y', 'radius', etc.
+            Dictionary of active blobs containing keys: 'x', 'y', 'radius', 'appeared', etc.
         divided_dflat_paths : dict
             Dictionary mapping blob ID to the Path of the saved ratioed flat.
 
         Returns
         -------
-        updated_dflat_path : Path
-            Path to the saved updated D-flat.
+        updated_dflat_paths : list of Path
+            List of paths to the saved incremental D-flat FITS files in chronological order.
         """
         if not isinstance(blobs, dict) or not blobs:
             self.logger.warning("No active blobs to process for D-flat insertion.")
-            return None
+            return []
 
         # Store active blobs and ratioed flat paths for parameter file serialization
         self.active_blobs = blobs
         self.divided_dflat_paths = divided_dflat_paths
+        self.updated_dflat_paths = {}
 
-        # 1. Get the current reference D-flat
+        # Sort eligible blobs chronologically by appearance MJD (tie-break by blob ID)
+        eligible_blobs = []
+        for b_id, b_info in blobs.items():
+            if b_id not in divided_dflat_paths:
+                self.logger.warning(f"No ratioed flat path found for blob {b_id}. Skipping.")
+                continue
+            div_path = divided_dflat_paths[b_id]
+            if not div_path.is_file():
+                self.logger.warning(f"Ratioed flat file not found at: {div_path}. Skipping.")
+                continue
+            eligible_blobs.append((b_id, b_info))
+
+        if not eligible_blobs:
+            self.logger.warning("No active blobs with valid ratioed flats for D-flat insertion.")
+            return []
+
+        eligible_blobs.sort(key=lambda item: (float(item[1].get('appeared', 0.0)), int(item[0])))
+
+        # 1. Get the baseline reference D-flat
         dflat_path, dflat_hdul = self.get_current_flat('dflat')
-        dflat_filename = dflat_path.name
+        base_stem = (
+            dflat_path.stem[:-len('_dfl')]
+            if dflat_path.stem.endswith('_dfl')
+            else dflat_path.stem
+        )
 
-        # Copy the HDUList structure and contents exactly to preserve all extensions
+        # Carry forward a cumulative HDUList starting from the CRDS baseline D-flat
         updated_hdul = fits.HDUList([hdu.copy() for hdu in dflat_hdul])
-        
         current_sci = updated_hdul['SCI', 1].data
         current_err = updated_hdul['ERR', 1].data
         current_dq = updated_hdul['DQ', 1].data
@@ -1760,21 +1944,19 @@ class MakeDFlat(object):
         ny, nx = current_sci.shape
         y_grid, x_grid = np.ogrid[:ny, :nx]
 
-        # 2. Iterate through each active blob
-        for b_id, b_info in blobs.items():
-            if b_id not in divided_dflat_paths:
-                self.logger.warning(f"No ratioed flat path found for blob {b_id}. Skipping.")
-                continue
+        out_dir = Path(self.params['paths']['output']) / 'dflats'
+        out_dir.mkdir(parents=True, exist_ok=True)
 
+        updated_dflat_paths = []
+        cumulative_blobs = {}
+
+        # 2. Incrementally insert each blob, update CRDS headers, and save FITS + cumulative .reg
+        for b_id, b_info in eligible_blobs:
             div_path = divided_dflat_paths[b_id]
-            if not div_path.is_file():
-                self.logger.warning(f"Ratioed flat file not found at: {div_path}. Skipping.")
-                continue
-
-            # Extract blob parameters
             x = b_info['x']
             y = b_info['y']
             radius = b_info['radius']
+            appeared_mjd = float(b_info['appeared'])
 
             # Convert 1-based detector coordinates to 0-based numpy array coordinates
             np_x = x - 1.0
@@ -1782,13 +1964,11 @@ class MakeDFlat(object):
             dist_sq = (x_grid - np_x)**2 + (y_grid - np_y)**2
             mask = dist_sq <= radius**2
 
-            # Load the ratioed flat data
             self.logger.info(f"Extracting region for blob {b_id} from {div_path.name}")
             with fits.open(div_path) as div_hdul:
                 div_sci = div_hdul['SCI', 1].data
                 div_err = div_hdul['ERR', 1].data
 
-                # Insert the extracted region into the current D-flat
                 current_sci[mask] = div_sci[mask]
                 current_err[mask] = div_err[mask]
 
@@ -1797,29 +1977,39 @@ class MakeDFlat(object):
 
             self.logger.info(f"Inserted blob {b_id} at x={x:.2f}, y={y:.2f} with radius={radius:.2f}")
 
-        # Construct and add a structured COMMENT section documenting active blob updates and file lists
-        self._add_dflat_header_comments(updated_hdul[0].header, blobs, divided_dflat_paths)
+            # Build incremental filename (<base>_<blob_id>_dfl.fits) and update CRDS keywords
+            updated_stem = f"{base_stem}_{b_id}_dfl"
+            updated_filename = f"{updated_stem}.fits"
+            useafter_str = Time(appeared_mjd, format='mjd').to_datetime().strftime('%b %d %Y %H:%M:%S')
+            utc_now_str = datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%S')
 
-        # 3. Save the updated D-flat with the updated name
-        today_str = datetime.now().strftime("%Y%m%d")
-        updated_filename = f"{dflat_path.stem}_updated_{today_str}.fits"
-        
-        out_dir = Path(self.params['paths']['output']) / 'dflats'
-        out_dir.mkdir(parents=True, exist_ok=True)
-        updated_dflat_path = out_dir / updated_filename
+            hdr = updated_hdul[0].header
+            hdr['USEAFTER'] = useafter_str
+            hdr['FILENAME'] = updated_filename
+            hdr['ROOTNAME'] = updated_stem.upper()
+            hdr['DATE'] = utc_now_str
 
-        updated_hdul.writeto(str(updated_dflat_path), overwrite=True)
-        self.logger.info(f"Saved final updated D-flat at: {updated_dflat_path}")
+            # Append structured HISTORY block only for the newly inserted blob (cumulative across steps)
+            self._add_dflat_header_comments(hdr, {b_id: b_info}, divided_dflat_paths)
 
-        # 4. Generate DS9 region file for the updated D-flat (contains only the updated blobs)
-        updated_blobs = {b_id: b_info for b_id, b_info in blobs.items() if b_id in divided_dflat_paths}
-        reg_file = out_dir / f"{dflat_path.stem}_updated_{today_str}.reg"
-        self._write_ds9_region_file(updated_blobs, reg_file, color='green')
+            updated_dflat_path = out_dir / updated_filename
+            updated_hdul.writeto(str(updated_dflat_path), overwrite=True)
+            self.logger.info(
+                f"Saved incremental D-flat for blob {b_id} (USEAFTER='{useafter_str}') at: {updated_dflat_path}"
+            )
+
+            # Save cumulative DS9 region file containing all blobs added up to this file
+            cumulative_blobs[b_id] = b_info
+            reg_file = out_dir / f"{updated_stem}.reg"
+            self._write_ds9_region_file(cumulative_blobs, reg_file, color='green')
+
+            self.updated_dflat_paths[b_id] = updated_dflat_path
+            updated_dflat_paths.append(updated_dflat_path)
 
         dflat_hdul.close()
         updated_hdul.close()
 
-        return updated_dflat_path
+        return updated_dflat_paths
 
     def save_pipeline_params(self, filename=None):
         """Saves the current pipeline parameters (self.params) to a YAML file
@@ -1850,6 +2040,7 @@ class MakeDFlat(object):
         if 'dflat_denominator' not in self.params['processing']:
             # Fall back to existing dflat_numerator if defined, otherwise default to 'ref'
             self.params['processing']['dflat_denominator'] = self.params['processing'].get('dflat_numerator', 'ref')
+        self.params['processing'].setdefault('tvb_corr', True)
 
         def make_yaml_friendly(data):
             if isinstance(data, dict):
@@ -1935,6 +2126,12 @@ class MakeDFlat(object):
                     b_entry['dflat_divided'] = div_path.name if isinstance(div_path, Path) else Path(div_path).name
                 else:
                     b_entry['dflat_divided'] = f"HST_WFC3_IR_{filt}_{b_id}_DFlat.fits"
+
+                if hasattr(self, 'updated_dflat_paths') and b_id in self.updated_dflat_paths:
+                    upd_path = self.updated_dflat_paths[b_id]
+                    b_entry['dflat_updated'] = upd_path.name if isinstance(upd_path, Path) else Path(upd_path).name
+                else:
+                    b_entry['dflat_updated'] = None
                 
                 blobs_list.append(b_entry)
 
